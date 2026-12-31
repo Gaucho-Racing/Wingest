@@ -6111,6 +6111,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows",
  "windows-capture",
  "winreg",
 ]

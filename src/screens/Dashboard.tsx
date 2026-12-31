@@ -240,7 +240,7 @@ export function Dashboard({ info, onChangeVehicle, onReload }: Props) {
               <CircleAlert />
               <span>
                 {info.prefs.capture_target.kind === "game"
-                  ? "No new frames from F1 25. Windows can't capture a minimized window, so the last frame repeats until you restore the game."
+                  ? "Waiting for F1 25 to be on screen. Windows can't capture the game while it's closed or minimized, so the last frame repeats until it's back."
                   : "No new frames from the screen. The last frame repeats until capture resumes."}
               </span>
             </div>
