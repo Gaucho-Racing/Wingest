@@ -159,7 +159,9 @@ mod imp {
         }
     }
 
-    pub enum Capture {
+    pub struct Capture(Inner);
+
+    enum Inner {
         Monitor(Control),
         Game {
             stop: Arc<AtomicBool>,
@@ -187,24 +189,24 @@ mod imp {
                         .name("game-capture".into())
                         .spawn(move || follow_game(interval, frames, &flag))
                         .map_err(|e| CaptureError::Failed(e.to_string()))?;
-                    Ok(Self::Game { stop, follower })
+                    Ok(Self(Inner::Game { stop, follower }))
                 }
                 CaptureTarget::Monitor => {
                     let monitor =
                         Monitor::primary().map_err(|e| CaptureError::Failed(e.to_string()))?;
                     Handler::start_free_threaded(settings(monitor, interval, frames))
-                        .map(Self::Monitor)
+                        .map(|control| Self(Inner::Monitor(control)))
                         .map_err(|e| CaptureError::Failed(e.to_string()))
                 }
             }
         }
 
         pub fn stop(self) {
-            match self {
-                Self::Monitor(control) => {
+            match self.0 {
+                Inner::Monitor(control) => {
                     let _ = control.stop();
                 }
-                Self::Game { stop, follower } => {
+                Inner::Game { stop, follower } => {
                     stop.store(true, Ordering::Relaxed);
                     follower.thread().unpark();
                     let _ = follower.join();
