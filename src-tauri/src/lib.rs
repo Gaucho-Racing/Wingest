@@ -114,6 +114,21 @@ impl AppState {
             .ok_or("Set up this PC for a vehicle first.")?;
         Ok(Media::new(api::Client::new(server.api_url()), key))
     }
+
+    /// Which server and vehicle a recording belongs to, so a leftover one is
+    /// only ever resumed with that vehicle's key.
+    async fn recording_owner(&self) -> Option<String> {
+        let prefs = self.prefs.lock().await;
+        Some(format!(
+            "{}#{}",
+            prefs.server.api_url(),
+            prefs.vehicle_id.as_deref()?
+        ))
+    }
+
+    fn recordings_dir(&self) -> PathBuf {
+        self.data_dir.join("recordings")
+    }
 }
 
 fn key_name(device: &str, vehicle: &str) -> String {
@@ -378,11 +393,20 @@ async fn start_recording(state: State<'_, AppState>) -> CmdResult<()> {
     }
     ensure_capture(&state, &mut p).await?;
     let dir = state
-        .data_dir
-        .join("recordings")
+        .recordings_dir()
         .join(uuid::Uuid::new_v4().to_string());
+    let owner = state.recording_owner().await.unwrap_or_default();
     let video = state.prefs.lock().await.video;
-    match Recorder::start(&p.frames, media, dir, video.record, video.record_bitrate()).await {
+    match Recorder::start(
+        &p.frames,
+        media,
+        owner,
+        dir,
+        video.record,
+        video.record_bitrate(),
+    )
+    .await
+    {
         Ok(r) => {
             p.recorder = Some(r);
             Ok(())
@@ -512,6 +536,11 @@ pub fn run() {
                     let state = handle.state::<AppState>();
                     if let Err(e) = start_telemetry(&state).await {
                         tracing::warn!("couldn't resume telemetry: {e}");
+                    }
+                    if let (Ok(media), Some(owner)) =
+                        (state.media().await, state.recording_owner().await)
+                    {
+                        recorder::resume(media, owner, state.recordings_dir()).await;
                     }
                 });
             }

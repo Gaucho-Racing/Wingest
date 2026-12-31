@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, Command};
 use tokio::sync::{OnceCell, watch};
@@ -19,6 +19,7 @@ const SEGMENT_SECONDS: u32 = 6;
 const KEYFRAME_SECONDS: u32 = 2;
 const SCAN_EVERY: Duration = Duration::from_secs(1);
 const STDERR_LINES: usize = 20;
+const STATE_FILE: &str = "recording.json";
 #[cfg(windows)]
 const ENCODERS: &[&str] = &["h264_nvenc", "h264_qsv", "h264_amf", "h264_mf"];
 #[cfg(not(windows))]
@@ -61,6 +62,7 @@ impl Recorder {
     pub async fn start(
         frames: &Frames,
         media: Media,
+        owner: String,
         dir: PathBuf,
         quality: Quality,
         bitrate: u64,
@@ -90,7 +92,16 @@ impl Recorder {
             started_at_us: chrono::Utc::now().timestamp_micros(),
             status: status_tx,
         };
-        let task = tokio::spawn(job.run(child, Latest::new(frames), stop_rx));
+        let progress = Progress {
+            owner,
+            started_at_us: job.started_at_us,
+            width: size.0,
+            height: size.1,
+            fps: quality.fps,
+            ..Default::default()
+        };
+        job.save(&progress).await;
+        let task = tokio::spawn(job.run(child, progress, Latest::new(frames), stop_rx));
         Ok(Self { status, stop, task })
     }
 
@@ -268,11 +279,63 @@ fn parse_playlist(text: &str) -> Vec<Segment> {
     segments
 }
 
-#[derive(Default)]
+/// What a recording has sent so far, kept next to its segments so a
+/// recording interrupted by a crash or a refused upload can be finished the
+/// next time Wingest starts.
+#[derive(Default, Serialize, Deserialize)]
 struct Progress {
+    owner: String,
+    started_at_us: i64,
+    width: u32,
+    height: u32,
+    fps: u32,
+    ended_at_us: Option<i64>,
     video: Option<String>,
     init_sent: bool,
     next: u32,
+}
+
+/// Finishes uploading recordings an earlier run left behind for the same
+/// server and vehicle. Recordings for another vehicle wait until it's set up
+/// again; folders with nothing to send are removed.
+pub async fn resume(media: Media, owner: String, recordings: PathBuf) {
+    let Ok(mut entries) = tokio::fs::read_dir(&recordings).await else {
+        return;
+    };
+    let mut left = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        left.push(entry.path());
+    }
+    for dir in left {
+        let saved = tokio::fs::read(dir.join(STATE_FILE))
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Progress>(&b).ok());
+        let Some(progress) = saved else {
+            if tokio::fs::metadata(dir.join("index.m3u8")).await.is_err() {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+            }
+            continue;
+        };
+        if progress.owner != owner {
+            continue;
+        }
+        let (status, _) = watch::channel(RecordingStatus::default());
+        let job = Job {
+            media: media.clone(),
+            dir: dir.clone(),
+            size: (progress.width, progress.height),
+            fps: progress.fps,
+            started_at_us: progress.started_at_us,
+            status,
+        };
+        let ended_at_us = match progress.ended_at_us {
+            Some(at) => at,
+            None => job.recorded_until().await,
+        };
+        tracing::info!(dir = %dir.display(), "resuming an interrupted recording");
+        job.drain(progress, ended_at_us).await;
+    }
 }
 
 struct Job {
@@ -285,7 +348,13 @@ struct Job {
 }
 
 impl Job {
-    async fn run(self, mut child: Child, latest: Latest, stop: watch::Receiver<bool>) {
+    async fn run(
+        self,
+        mut child: Child,
+        progress: Progress,
+        latest: Latest,
+        stop: watch::Receiver<bool>,
+    ) {
         let stdin = child.stdin.take().expect("stdin is piped");
         let stderr = collect_stderr(child.stderr.take().expect("stderr is piped"));
         let feeder = tokio::spawn(feed(
@@ -297,7 +366,7 @@ impl Job {
             self.status.clone(),
         ));
 
-        let uploaded = self.upload_while_running(&feeder).await;
+        let uploaded = self.upload_while_running(progress, &feeder).await;
         let frames = feeder.await.unwrap_or(0);
         let exit = child.wait().await;
         let ended_at_us = self.started_at_us + frames as i64 * 1_000_000 / i64::from(self.fps);
@@ -314,22 +383,50 @@ impl Job {
             }
         });
 
+        let (mut progress, uploaded) = uploaded;
+        progress.ended_at_us = Some(ended_at_us);
+        self.save(&progress).await;
         match uploaded {
-            Ok(progress) => self.drain(progress, ended_at_us).await,
+            Ok(()) => self.drain(progress, ended_at_us).await,
             Err(e) => self.fail(&e),
         }
     }
 
     async fn upload_while_running(
         &self,
+        mut progress: Progress,
         feeder: &tokio::task::JoinHandle<u64>,
-    ) -> Result<Progress, MediaError> {
-        let mut progress = Progress::default();
+    ) -> (Progress, Result<(), MediaError>) {
         while !feeder.is_finished() {
             sleep(SCAN_EVERY).await;
-            self.upload_ready(&mut progress, false).await?;
+            if let Err(e) = self.upload_ready(&mut progress, false).await {
+                return (progress, Err(e));
+            }
         }
-        Ok(progress)
+        (progress, Ok(()))
+    }
+
+    async fn save(&self, progress: &Progress) {
+        let Ok(json) = serde_json::to_vec(progress) else {
+            return;
+        };
+        let tmp = self.dir.join(format!("{STATE_FILE}.tmp"));
+        if tokio::fs::write(&tmp, json).await.is_ok() {
+            let _ = tokio::fs::rename(&tmp, self.dir.join(STATE_FILE)).await;
+        }
+    }
+
+    /// Where a recording that never stopped cleanly ends: after the last
+    /// segment ffmpeg finished.
+    async fn recorded_until(&self) -> i64 {
+        let text = tokio::fs::read_to_string(self.dir.join("index.m3u8"))
+            .await
+            .unwrap_or_default();
+        self.started_at_us
+            + parse_playlist(&text)
+                .iter()
+                .map(|s| s.duration_us)
+                .sum::<i64>()
     }
 
     async fn drain(&self, mut progress: Progress, ended_at_us: i64) {
@@ -343,10 +440,16 @@ impl Job {
                     sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(60));
                 }
+                Err(e) if e.video_gone() && progress.next == 0 && progress.video.is_some() => {
+                    progress.video = None;
+                    progress.init_sent = false;
+                    self.save(&progress).await;
+                }
                 Err(e) => return self.fail(&e),
             }
         }
         let Some(video) = progress.video else {
+            let _ = tokio::fs::remove_dir_all(&self.dir).await;
             return;
         };
         loop {
@@ -405,6 +508,7 @@ impl Job {
                     .await?;
                 self.status.send_modify(|s| s.video_id = Some(id.clone()));
                 progress.video = Some(id.clone());
+                self.save(progress).await;
                 id
             }
         };
@@ -413,6 +517,7 @@ impl Job {
                 .upload_init(&id, &self.dir.join("init.mp4"))
                 .await?;
             progress.init_sent = true;
+            self.save(progress).await;
         }
         let mut offset_us = 0i64;
         for segment in &segments {
@@ -423,6 +528,7 @@ impl Job {
                     .upload_segment(&id, segment.seq, started, segment.duration_us, &file)
                     .await?;
                 progress.next = segment.seq + 1;
+                self.save(progress).await;
                 let _ = tokio::fs::remove_file(&file).await;
                 self.status.send_modify(|s| {
                     s.segments_uploaded += 1;

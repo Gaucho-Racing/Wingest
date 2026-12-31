@@ -46,6 +46,12 @@ impl MediaError {
         matches!(self, MediaError::Api(e) if matches!(e.status(), Some(401 | 403)))
     }
 
+    /// Mapache no longer has the video, as when it deleted one nothing was
+    /// uploaded for.
+    pub fn video_gone(&self) -> bool {
+        matches!(self, MediaError::Api(e) if e.status() == Some(404))
+    }
+
     pub fn retryable(&self) -> bool {
         match self {
             MediaError::Api(e) => e.status().is_none_or(|s| s >= 500 || s == 429),
