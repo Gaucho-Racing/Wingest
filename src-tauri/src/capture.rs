@@ -18,12 +18,14 @@ pub type Frames = broadcast::Sender<Arc<Frame>>;
 pub const FRAME_RATE: u32 = 30;
 
 #[derive(Debug, thiserror::Error)]
-#[cfg_attr(not(windows), allow(dead_code))]
 pub enum CaptureError {
+    #[cfg(windows)]
     #[error("F1 25 isn't running. Start the game, or capture the whole screen instead.")]
     GameNotFound,
+    #[cfg(windows)]
     #[error("screen capture failed: {0}")]
     Failed(String),
+    #[cfg(not(windows))]
     #[error("screen capture only works on Windows")]
     Unsupported,
 }
