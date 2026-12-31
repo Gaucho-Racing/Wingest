@@ -12,6 +12,20 @@ export interface Prefs {
   hardware_id: string | null;
   udp_port: number;
   capture_target: CaptureTarget;
+  video: VideoSettings;
+}
+
+export type Tier = "standard" | "high" | "max";
+
+export interface Quality {
+  height: number;
+  fps: number;
+  tier: Tier;
+}
+
+export interface VideoSettings {
+  record: Quality;
+  live: Quality;
 }
 
 export interface Scope {
@@ -84,7 +98,9 @@ export interface RecordingStatus {
   encoder: string | null;
   width: number;
   height: number;
-  dropped_frames: number;
+  fps: number;
+  bitrate: number;
+  stalled: boolean;
   segments_recorded: number;
   segments_uploaded: number;
   video_id: string | null;
@@ -96,6 +112,9 @@ export interface LiveStatus {
   live: boolean;
   width: number;
   height: number;
+  fps: number;
+  bitrate: number;
+  stalled: boolean;
   last_error: string | null;
 }
 
@@ -121,6 +140,7 @@ export const api = {
   stopStreaming: () => invoke<void>("stop_streaming"),
   setUdpPort: (port: number) => invoke<Prefs>("set_udp_port", { port }),
   setCaptureTarget: (target: CaptureTarget) => invoke<Prefs>("set_capture_target", { target }),
+  setVideoSettings: (video: VideoSettings) => invoke<Prefs>("set_video_settings", { video }),
   startRecording: () => invoke<void>("start_recording"),
   stopRecording: () => invoke<void>("stop_recording"),
   startLive: () => invoke<void>("start_live"),

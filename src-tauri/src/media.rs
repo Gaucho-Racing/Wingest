@@ -29,8 +29,11 @@ struct Created {
 pub enum MediaError {
     #[error(transparent)]
     Api(#[from] ApiError),
-    #[error("couldn't read {0}")]
-    File(#[from] std::io::Error),
+    #[error("couldn't read {path}: {source}")]
+    File {
+        path: String,
+        source: std::io::Error,
+    },
     #[error("storage refused the upload ({0})")]
     Storage(u16),
     #[error("couldn't reach storage: {0}")]
@@ -48,9 +51,18 @@ impl MediaError {
             MediaError::Api(e) => e.status().is_none_or(|s| s >= 500 || s == 429),
             MediaError::Storage(s) => *s >= 500 || *s == 403,
             MediaError::Network(_) => true,
-            MediaError::File(_) => false,
+            MediaError::File { .. } => false,
         }
     }
+}
+
+async fn read(file: &Path) -> Result<Vec<u8>, MediaError> {
+    tokio::fs::read(file)
+        .await
+        .map_err(|source| MediaError::File {
+            path: file.display().to_string(),
+            source,
+        })
 }
 
 /// The media service's device routes, called with the connection's upload key.
@@ -88,7 +100,7 @@ impl Media {
     }
 
     pub async fn upload_init(&self, video: &str, file: &Path) -> Result<(), MediaError> {
-        let bytes = tokio::fs::read(file).await?;
+        let bytes = read(file).await?;
         let upload: Presigned = self
             .send(
                 Method::PUT,
@@ -114,7 +126,7 @@ impl Media {
         duration_us: i64,
         file: &Path,
     ) -> Result<(), MediaError> {
-        let bytes = tokio::fs::read(file).await?;
+        let bytes = read(file).await?;
         let body = json!({ "started_at_us": started_at_us, "duration_us": duration_us, "size_bytes": bytes.len() });
         let upload: Presigned = self
             .send(

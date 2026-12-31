@@ -28,7 +28,7 @@ use crate::live::{Live, LiveStatus};
 use crate::media::Media;
 use crate::recorder::{Recorder, RecordingStatus};
 use crate::session::Session;
-use crate::store::{CaptureTarget, Prefs, PrefsFile, Scope};
+use crate::store::{CaptureTarget, Prefs, PrefsFile, Scope, VideoSettings};
 use crate::telemetry::{Telemetry, TelemetryStatus};
 use crate::uploader::{UploadStatus, Uploader};
 
@@ -345,10 +345,23 @@ async fn set_capture_target(state: State<'_, AppState>, target: CaptureTarget) -
     state.update_prefs(|p| p.capture_target = target).await
 }
 
+#[tauri::command]
+async fn set_video_settings(state: State<'_, AppState>, video: VideoSettings) -> CmdResult<Prefs> {
+    video.validate()?;
+    if state.pipeline.lock().await.capture.is_some() {
+        return Err("Stop recording and streaming before changing video quality.".into());
+    }
+    state.update_prefs(|p| p.video = video).await
+}
+
 async fn ensure_capture(state: &AppState, pipeline: &mut Pipeline) -> CmdResult<()> {
     if pipeline.capture.is_none() {
-        let target = state.prefs.lock().await.capture_target.clone();
-        pipeline.capture = Some(Capture::start(&target, pipeline.frames.clone()).map_err(err)?);
+        let (target, fps) = {
+            let prefs = state.prefs.lock().await;
+            (prefs.capture_target.clone(), prefs.video.capture_fps())
+        };
+        pipeline.capture =
+            Some(Capture::start(&target, fps, pipeline.frames.clone()).map_err(err)?);
     }
     Ok(())
 }
@@ -368,7 +381,8 @@ async fn start_recording(state: State<'_, AppState>) -> CmdResult<()> {
         .data_dir
         .join("recordings")
         .join(uuid::Uuid::new_v4().to_string());
-    match Recorder::start(&p.frames, media, dir).await {
+    let video = state.prefs.lock().await.video;
+    match Recorder::start(&p.frames, media, dir, video.record, video.record_bitrate()).await {
         Ok(r) => {
             p.recorder = Some(r);
             Ok(())
@@ -396,7 +410,8 @@ async fn start_live(state: State<'_, AppState>) -> CmdResult<()> {
         return Ok(());
     }
     ensure_capture(&state, &mut p).await?;
-    match Live::start(&p.frames, &media).await {
+    let video = state.prefs.lock().await.video;
+    match Live::start(&p.frames, &media, video.live, video.live_bitrate()).await {
         Ok(l) => {
             p.live = Some(l);
             Ok(())
@@ -459,8 +474,15 @@ fn pinned_hardware_id(prefs_file: &PrefsFile, prefs: &mut Prefs) -> String {
     id
 }
 
+/// LiveKit's signaling pulls in rustls with `ring` while everything else uses
+/// `aws-lc-rs`; with both compiled in, rustls needs the choice made once.
+fn install_crypto() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_crypto();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -508,6 +530,7 @@ pub fn run() {
             stop_streaming,
             set_udp_port,
             set_capture_target,
+            set_video_settings,
             start_recording,
             stop_recording,
             start_live,

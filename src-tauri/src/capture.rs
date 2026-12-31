@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 
@@ -10,12 +11,9 @@ pub struct Frame {
     pub data: Vec<u8>,
     pub width: u32,
     pub height: u32,
-    pub at_us: i64,
 }
 
 pub type Frames = broadcast::Sender<Arc<Frame>>;
-
-pub const FRAME_RATE: u32 = 30;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
@@ -34,6 +32,45 @@ pub fn channel() -> Frames {
     broadcast::channel(4).0
 }
 
+const STALL_AFTER: Duration = Duration::from_secs(2);
+
+/// The newest captured frame. Outputs run on their own clock and repeat the
+/// last frame when capture stops delivering, as it does while the game window
+/// is minimized.
+pub struct Latest {
+    rx: broadcast::Receiver<Arc<Frame>>,
+    at: Option<Instant>,
+}
+
+impl Latest {
+    pub fn new(frames: &Frames) -> Self {
+        Self {
+            rx: frames.subscribe(),
+            at: None,
+        }
+    }
+
+    /// Takes the newest frame that arrived since the last call, if any.
+    pub fn fresh(&mut self) -> Option<Arc<Frame>> {
+        let mut fresh = None;
+        loop {
+            match self.rx.try_recv() {
+                Ok(f) => fresh = Some(f),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        if fresh.is_some() {
+            self.at = Some(Instant::now());
+        }
+        fresh
+    }
+
+    pub fn stalled(&self) -> bool {
+        self.at.is_none_or(|t| t.elapsed() > STALL_AFTER)
+    }
+}
+
 #[cfg(windows)]
 pub use imp::Capture;
 
@@ -42,7 +79,11 @@ pub struct Capture;
 
 #[cfg(not(windows))]
 impl Capture {
-    pub fn start(_target: &CaptureTarget, _frames: Frames) -> Result<Self, CaptureError> {
+    pub fn start(
+        _target: &CaptureTarget,
+        _fps: u32,
+        _frames: Frames,
+    ) -> Result<Self, CaptureError> {
         Err(CaptureError::Unsupported)
     }
 
@@ -64,7 +105,7 @@ mod imp {
     };
     use windows_capture::window::Window;
 
-    use super::{CaptureError, FRAME_RATE, Frame, Frames};
+    use super::{CaptureError, Frame, Frames};
     use crate::store::CaptureTarget;
 
     const GAME_PROCESSES: [&str; 2] = ["f1_25.exe", "f1_25_dx12.exe"];
@@ -93,7 +134,6 @@ mod imp {
             if self.frames.receiver_count() == 0 {
                 return Ok(());
             }
-            let at_us = chrono::Utc::now().timestamp_micros();
             let (width, height) = (frame.width(), frame.height());
             let buffer = frame.buffer().map_err(|e| e.to_string())?;
             let data = buffer.as_nopadding_buffer(&mut self.scratch).to_vec();
@@ -101,7 +141,6 @@ mod imp {
                 data,
                 width,
                 height,
-                at_us,
             }));
             Ok(())
         }
@@ -112,9 +151,13 @@ mod imp {
     }
 
     impl Capture {
-        pub fn start(target: &CaptureTarget, frames: Frames) -> Result<Self, CaptureError> {
+        pub fn start(
+            target: &CaptureTarget,
+            fps: u32,
+            frames: Frames,
+        ) -> Result<Self, CaptureError> {
             let interval = MinimumUpdateIntervalSettings::Custom(Duration::from_micros(
-                1_000_000 / u64::from(FRAME_RATE),
+                1_000_000 / u64::from(fps.max(1)),
             ));
             let control = match target {
                 CaptureTarget::Game => {

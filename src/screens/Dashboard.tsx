@@ -12,6 +12,7 @@ import {
 } from "../lib/api";
 import { Wordmark } from "../components/Wordmark";
 import { StatusLabel, type Tone } from "../components/StatusLabel";
+import { QualitySettings } from "../components/QualitySettings";
 
 interface Props {
   info: AppInfo;
@@ -75,6 +76,7 @@ export function Dashboard({ info, onChangeVehicle, onReload }: Props) {
   const recording = !!rec?.recording;
   const uploadingTail = !!rec && !rec.recording && !rec.finished && !rec.last_error;
   const streaming = !!t;
+  const stalled = (recording && !!rec?.stalled) || (!!live?.live && live.stalled);
 
   const scope = info.prefs.scope!;
   const vehicleUrl = `${appUrl[info.server]}/${scope.org_slug}/${scope.vehicle_slug}/live`;
@@ -185,7 +187,7 @@ export function Dashboard({ info, onChangeVehicle, onReload }: Props) {
         <Panel
           full
           title="Video"
-          channel={rec?.encoder ? `${rec.encoder} · ${rec.width}×${rec.height}` : undefined}
+          channel={rec?.recording && rec.encoder ? `${rec.encoder} · ${rec.height}p${rec.fps}` : undefined}
           meta={<StatusLabel {...videoTone(status)} live={!!live?.live || recording} />}
         >
           {!info.capture_supported && (
@@ -233,14 +235,29 @@ export function Dashboard({ info, onChangeVehicle, onReload }: Props) {
               )}
             </div>
           </div>
+          {stalled && (
+            <div className="notice warning">
+              <CircleAlert />
+              <span>
+                {info.prefs.capture_target.kind === "game"
+                  ? "No new frames from F1 25. Windows can't capture a minimized window, so the last frame repeats until you restore the game."
+                  : "No new frames from the screen. The last frame repeats until capture resumes."}
+              </span>
+            </div>
+          )}
           <div className="stats" style={{ ["--cols" as string]: 4 }}>
             <Stat label="Segments recorded" value={rec ? rec.segments_recorded.toString() : "–"} />
             <Stat label="Segments uploaded" value={rec ? rec.segments_uploaded.toString() : "–"} />
-            <Stat label="Frames dropped" value={rec ? rec.dropped_frames.toLocaleString() : "–"} />
-            <Stat label="Live" value={live?.live ? `${live.width}×${live.height}` : "Off"} />
+            <Stat label="Recording" value={rec?.recording ? `${rec.height}p${rec.fps}` : "Off"} />
+            <Stat label="Live" value={live?.live ? `${live.height}p${live.fps}` : "Off"} />
           </div>
           {rec?.last_error && <p className="error">{rec.last_error}</p>}
           {live?.last_error && <p className="error">{live.last_error}</p>}
+          <QualitySettings
+            value={info.prefs.video}
+            disabled={!!status?.capturing || !info.capture_supported}
+            onChange={(video) => run("quality", () => api.setVideoSettings(video))}
+          />
         </Panel>
       </main>
     </div>

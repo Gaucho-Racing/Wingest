@@ -23,6 +23,8 @@ pub struct Prefs {
     pub udp_port: u16,
     #[serde(default)]
     pub capture_target: CaptureTarget,
+    #[serde(default)]
+    pub video: VideoSettings,
 }
 
 fn default_port() -> u16 {
@@ -43,6 +45,94 @@ pub enum CaptureTarget {
     #[default]
     Game,
     Monitor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    Standard,
+    High,
+    Max,
+}
+
+/// One output's quality. Frames are scaled to fit a 16:9 canvas of `height`
+/// lines and padded, so the output size never depends on the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quality {
+    pub height: u32,
+    pub fps: u32,
+    pub tier: Tier,
+}
+
+impl Quality {
+    pub fn size(self) -> (u32, u32) {
+        let width = (self.height * 16 / 9 + 1) & !1;
+        (width, self.height)
+    }
+
+    fn bitrate(self, bits_per_pixel: [f64; 3], cap: u64) -> u64 {
+        let (w, h) = self.size();
+        let bpp = match self.tier {
+            Tier::Standard => bits_per_pixel[0],
+            Tier::High => bits_per_pixel[1],
+            Tier::Max => bits_per_pixel[2],
+        };
+        ((f64::from(w * h) * f64::from(self.fps) * bpp) as u64).min(cap)
+    }
+}
+
+pub const RECORD_HEIGHTS: [u32; 3] = [720, 1080, 1440];
+pub const LIVE_HEIGHTS: [u32; 3] = [540, 720, 1080];
+pub const FRAME_RATES: [u32; 2] = [30, 60];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoSettings {
+    pub record: Quality,
+    pub live: Quality,
+}
+
+impl Default for VideoSettings {
+    fn default() -> Self {
+        Self {
+            record: Quality {
+                height: 1080,
+                fps: 60,
+                tier: Tier::High,
+            },
+            live: Quality {
+                height: 720,
+                fps: 30,
+                tier: Tier::High,
+            },
+        }
+    }
+}
+
+impl VideoSettings {
+    pub fn record_bitrate(&self) -> u64 {
+        self.record.bitrate([0.06, 0.09, 0.14], 50_000_000)
+    }
+
+    pub fn live_bitrate(&self) -> u64 {
+        self.live.bitrate([0.05, 0.075, 0.1], 8_000_000)
+    }
+
+    /// The capture rate both outputs can draw from.
+    pub fn capture_fps(&self) -> u32 {
+        self.record.fps.max(self.live.fps)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !RECORD_HEIGHTS.contains(&self.record.height)
+            || !LIVE_HEIGHTS.contains(&self.live.height)
+        {
+            return Err("Pick one of the listed resolutions.");
+        }
+        if !FRAME_RATES.contains(&self.record.fps) || !FRAME_RATES.contains(&self.live.fps) {
+            return Err("Pick 30 or 60 fps.");
+        }
+        Ok(())
+    }
 }
 
 pub struct PrefsFile {

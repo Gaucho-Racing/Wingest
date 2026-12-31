@@ -1,25 +1,28 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use livekit::options::{TrackPublishOptions, VideoCodec, VideoEncoding};
 use livekit::prelude::{LocalTrack, LocalVideoTrack, Room, RoomEvent, RoomOptions, TrackSource};
-use livekit::webrtc::video_frame::{VideoFrame, VideoRotation};
+use livekit::webrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
 use livekit::webrtc::video_source::native::NativeVideoSource;
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
 use serde::Serialize;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{MissedTickBehavior, interval};
 
-use crate::capture::{FRAME_RATE, Frame, Frames};
+use crate::capture::{Frames, Latest};
 use crate::media::{Media, MediaError};
+use crate::store::Quality;
 use crate::video;
-
-const MAX_EDGE: u32 = 1280;
-const MAX_BITRATE: u64 = 2_500_000;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct LiveStatus {
     pub live: bool,
     pub width: u32,
     pub height: u32,
+    pub fps: u32,
+    pub bitrate: u64,
+    pub stalled: bool,
     pub last_error: Option<String>,
 }
 
@@ -29,8 +32,6 @@ pub enum LiveError {
     Media(#[from] MediaError),
     #[error("couldn't join the live room: {0}")]
     Room(String),
-    #[error("no frames arrived from the screen capture")]
-    NoFrames,
 }
 
 /// Streams captured frames to the vehicle's live room. Mapache's publish
@@ -43,15 +44,13 @@ pub struct Live {
 }
 
 impl Live {
-    pub async fn start(frames: &Frames, media: &Media) -> Result<Self, LiveError> {
-        let mut rx = frames.subscribe();
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), next(&mut rx))
-            .await
-            .ok()
-            .flatten()
-            .ok_or(LiveError::NoFrames)?;
-        let size = video::fit(first.width, first.height, MAX_EDGE);
-
+    pub async fn start(
+        frames: &Frames,
+        media: &Media,
+        quality: Quality,
+        bitrate: u64,
+    ) -> Result<Self, LiveError> {
+        let size = quality.size();
         let grant = media.live_grant().await?;
         let (room, events) = Room::connect(&grant.url, &grant.token, RoomOptions::default())
             .await
@@ -72,23 +71,37 @@ impl Live {
             video_codec: VideoCodec::H264,
             simulcast: false,
             video_encoding: Some(VideoEncoding {
-                max_bitrate: MAX_BITRATE,
-                max_framerate: f64::from(FRAME_RATE),
+                max_bitrate: bitrate,
+                max_framerate: f64::from(quality.fps),
             }),
             ..Default::default()
         };
-        room.local_participant()
+        if let Err(e) = room
+            .local_participant()
             .publish_track(LocalTrack::Video(track), options)
             .await
-            .map_err(|e| LiveError::Room(e.to_string()))?;
+        {
+            let _ = room.close().await;
+            return Err(LiveError::Room(e.to_string()));
+        }
 
         let (tx, status) = watch::channel(LiveStatus {
             live: true,
             width: size.0,
             height: size.1,
+            fps: quality.fps,
+            bitrate,
+            stalled: true,
             last_error: None,
         });
-        let task = tokio::spawn(pump(source, rx, size, events, tx));
+        let task = tokio::spawn(pump(
+            source,
+            Latest::new(frames),
+            size,
+            quality.fps,
+            events,
+            tx,
+        ));
         Ok(Self { status, task, room })
     }
 
@@ -102,35 +115,41 @@ impl Live {
     }
 }
 
-async fn next(rx: &mut broadcast::Receiver<Arc<Frame>>) -> Option<Arc<Frame>> {
-    loop {
-        match rx.recv().await {
-            Ok(f) => return Some(f),
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => return None,
-        }
-    }
-}
-
+/// Sends a frame per tick, repeating the last capture when none arrived so
+/// viewers keep a picture while the game window is minimized.
 async fn pump(
     source: NativeVideoSource,
-    mut rx: broadcast::Receiver<Arc<Frame>>,
+    mut latest: Latest,
     size: (u32, u32),
-    mut events: tokio::sync::mpsc::UnboundedReceiver<RoomEvent>,
+    fps: u32,
+    mut events: mpsc::UnboundedReceiver<RoomEvent>,
     status: watch::Sender<LiveStatus>,
 ) {
+    let mut frame = VideoFrame {
+        rotation: VideoRotation::VideoRotation0,
+        timestamp_us: 0,
+        frame_metadata: None,
+        buffer: I420Buffer::new_black(size.0, size.1),
+    };
+    let mut stalled = true;
+    let mut tick = interval(Duration::from_micros(1_000_000 / u64::from(fps)));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            frame = next(&mut rx) => {
-                let Some(frame) = frame else { break };
-                let buffer = tokio::task::block_in_place(|| video::to_i420(&frame, size));
-                let vf = VideoFrame { rotation: VideoRotation::VideoRotation0, timestamp_us: frame.at_us, frame_metadata: None, buffer };
-                source.capture_frame(&vf);
+            _ = tick.tick() => {
+                if let Some(f) = latest.fresh() {
+                    frame.buffer = tokio::task::block_in_place(|| video::to_canvas(&f, size));
+                }
+                frame.timestamp_us = chrono::Utc::now().timestamp_micros();
+                source.capture_frame(&frame);
+                if latest.stalled() != stalled {
+                    stalled = latest.stalled();
+                    status.send_modify(|s| s.stalled = stalled);
+                }
             }
             event = events.recv() => match event {
                 Some(RoomEvent::Disconnected { reason }) => {
                     status.send_modify(|s| {
-                        s.live = false;
                         s.last_error = Some(format!("the live room closed ({reason:?})"));
                     });
                     break;
