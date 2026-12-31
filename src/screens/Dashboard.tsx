@@ -8,9 +8,7 @@ import {
   serverLabel,
   type AppInfo,
   type CaptureTarget,
-  type Org,
   type Status,
-  type Vehicle,
 } from "../lib/api";
 import { Wordmark } from "../components/Wordmark";
 import { StatusLabel, type Tone } from "../components/StatusLabel";
@@ -19,30 +17,17 @@ interface Props {
   info: AppInfo;
   onChangeVehicle: () => void;
   onReload: () => Promise<void>;
-  onSignOut: () => void;
 }
 
 const POLL_MS = 500;
 const formats: Record<number, string> = { 2025: "F1 25", 2026: "F1 25 Season Pack" };
 
-export function Dashboard({ info, onChangeVehicle, onReload, onSignOut }: Props) {
+export function Dashboard({ info, onChangeVehicle, onReload }: Props) {
   const [status, setStatus] = useState<Status | null>(null);
   const [rate, setRate] = useState(0);
-  const [org, setOrg] = useState<Org | null>(null);
-  const [vehicle, setVehicle] = useState<Vehicle | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   const last = useRef<{ readings: number; at: number } | null>(null);
-
-  useEffect(() => {
-    const orgId = info.prefs.org_id!;
-    Promise.all([api.orgs(), api.vehicles(orgId)])
-      .then(([orgs, vehicles]) => {
-        setOrg(orgs.find((o) => o.id === orgId) ?? null);
-        setVehicle(vehicles.find((v) => v.id === info.prefs.vehicle_id) ?? null);
-      })
-      .catch(() => {});
-  }, [info.prefs.org_id, info.prefs.vehicle_id]);
 
   useEffect(() => {
     let alive = true;
@@ -91,8 +76,8 @@ export function Dashboard({ info, onChangeVehicle, onReload, onSignOut }: Props)
   const uploadingTail = !!rec && !rec.recording && !rec.finished && !rec.last_error;
   const streaming = !!t;
 
-  const vehicleUrl =
-    org && vehicle ? `${appUrl[info.server]}/${org.slug}/${vehicle.slug}/live` : appUrl[info.server];
+  const scope = info.prefs.scope!;
+  const vehicleUrl = `${appUrl[info.server]}/${scope.org_slug}/${scope.vehicle_slug}/live`;
 
   return (
     <div className="app">
@@ -100,9 +85,9 @@ export function Dashboard({ info, onChangeVehicle, onReload, onSignOut }: Props)
         <div className="row" style={{ gap: 20 }}>
           <Wordmark />
           <div className="scope">
-            <span className="muted">{org?.name ?? "…"}</span>
+            <span className="muted">{scope.org_name}</span>
             <span className="sep">/</span>
-            <span>{vehicle?.name ?? "…"}</span>
+            <span>{scope.vehicle_name}</span>
             <span className="sep">·</span>
             <span className="subtle">{serverLabel[info.server]}</span>
           </div>
@@ -114,9 +99,6 @@ export function Dashboard({ info, onChangeVehicle, onReload, onSignOut }: Props)
           </button>
           <button className="btn" onClick={onChangeVehicle} disabled={recording || !!live}>
             Change vehicle
-          </button>
-          <button className="link" onClick={onSignOut}>
-            Sign out
           </button>
         </div>
       </header>
@@ -183,7 +165,11 @@ export function Dashboard({ info, onChangeVehicle, onReload, onSignOut }: Props)
               <button
                 className="btn"
                 disabled={pending === "key"}
-                onClick={() => run("key", () => api.setUpDevice(info.prefs.org_id!, info.prefs.vehicle_id!))}
+                onClick={() =>
+                  info.signed_in
+                    ? run("key", () => api.setUpDevice(info.prefs.org_id!, info.prefs.vehicle_id!))
+                    : onChangeVehicle()
+                }
               >
                 Get a new upload key
               </button>

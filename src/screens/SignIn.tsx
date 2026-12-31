@@ -3,7 +3,13 @@ import { LoaderCircle } from "lucide-react";
 import { api, message, serverLabel, type Server } from "../lib/api";
 import { Wordmark } from "../components/Wordmark";
 
-export function SignIn({ initialServer, onSignedIn }: { initialServer: Server; onSignedIn: () => void }) {
+interface Props {
+  initialServer: Server;
+  onSignedIn: () => void;
+  onCancel?: () => void;
+}
+
+export function SignIn({ initialServer, onSignedIn, onCancel }: Props) {
   const [server, setServer] = useState<Server>(initialServer);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -30,7 +36,11 @@ export function SignIn({ initialServer, onSignedIn }: { initialServer: Server; o
         <Wordmark />
         <div>
           <h1>Sign in to Mapache</h1>
-          <p className="muted">Send F1 25 telemetry, recordings, and live video to a vehicle.</p>
+          <p className="muted">
+            {onCancel
+              ? "Sign in to choose another vehicle. This PC keeps uploading in the meantime."
+              : "Send F1 25 telemetry, recordings, and live video to a vehicle."}
+          </p>
         </div>
         <div className="field">
           <label>Server</label>
@@ -68,10 +78,17 @@ export function SignIn({ initialServer, onSignedIn }: { initialServer: Server; o
           />
         </div>
         {error && <p className="error">{error}</p>}
-        <button className="btn primary" type="submit" disabled={busy || !email || !password}>
-          {busy && <LoaderCircle className="spin" />}
-          Sign in
-        </button>
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          {onCancel && (
+            <button className="btn" type="button" onClick={onCancel}>
+              Cancel
+            </button>
+          )}
+          <button className="btn primary" type="submit" disabled={busy || !email || !password}>
+            {busy && <LoaderCircle className="spin" />}
+            Sign in
+          </button>
+        </div>
       </form>
     </div>
   );

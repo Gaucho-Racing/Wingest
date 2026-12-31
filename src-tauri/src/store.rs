@@ -13,6 +13,10 @@ pub struct Prefs {
     pub server: Server,
     pub org_id: Option<String>,
     pub vehicle_id: Option<String>,
+    /// Names for the chosen org and vehicle, so the dashboard works from the
+    /// device's key alone once the user's session has ended.
+    #[serde(default)]
+    pub scope: Option<Scope>,
     pub device_id: Option<String>,
     pub hardware_id: Option<String>,
     #[serde(default = "default_port")]
@@ -23,6 +27,14 @@ pub struct Prefs {
 
 fn default_port() -> u16 {
     crate::f1::DEFAULT_PORT
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Scope {
+    pub org_name: String,
+    pub org_slug: String,
+    pub vehicle_name: String,
+    pub vehicle_slug: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

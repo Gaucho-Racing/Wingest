@@ -28,7 +28,7 @@ use crate::live::{Live, LiveStatus};
 use crate::media::Media;
 use crate::recorder::{Recorder, RecordingStatus};
 use crate::session::Session;
-use crate::store::{CaptureTarget, Prefs, PrefsFile};
+use crate::store::{CaptureTarget, Prefs, PrefsFile, Scope};
 use crate::telemetry::{Telemetry, TelemetryStatus};
 use crate::uploader::{UploadStatus, Uploader};
 
@@ -166,6 +166,7 @@ async fn sign_in(
                 p.org_id = None;
                 p.vehicle_id = None;
                 p.device_id = None;
+                p.scope = None;
             })
             .await?;
     }
@@ -221,6 +222,7 @@ async fn set_up_device(
             "This PC's device is disabled in Mapache. Enable it on the Devices page first.".into(),
         );
     }
+    let scope = scope_of(&session, &org, &vehicle).await?;
     let connected = core::connect(&session, &org, &vehicle, &device)
         .await
         .map_err(err)?;
@@ -233,10 +235,32 @@ async fn set_up_device(
             p.org_id = Some(org);
             p.vehicle_id = Some(vehicle);
             p.device_id = Some(device.id.clone());
+            p.scope = Some(scope);
         })
         .await?;
     start_telemetry(&state).await?;
     Ok(device)
+}
+
+async fn scope_of(session: &Session, org: &str, vehicle: &str) -> CmdResult<Scope> {
+    let o = core::orgs(session)
+        .await
+        .map_err(err)?
+        .into_iter()
+        .find(|o| o.id == org)
+        .ok_or("That organization is no longer available.")?;
+    let v = core::vehicles(session, org)
+        .await
+        .map_err(err)?
+        .into_iter()
+        .find(|v| v.id == vehicle)
+        .ok_or("That vehicle is archived or no longer available.")?;
+    Ok(Scope {
+        org_name: o.name,
+        org_slug: o.slug,
+        vehicle_name: v.name,
+        vehicle_slug: v.slug,
+    })
 }
 
 async fn start_telemetry(state: &AppState) -> CmdResult<()> {

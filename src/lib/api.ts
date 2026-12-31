@@ -7,10 +7,18 @@ export interface Prefs {
   server: Server;
   org_id: string | null;
   vehicle_id: string | null;
+  scope: Scope | null;
   device_id: string | null;
   hardware_id: string | null;
   udp_port: number;
   capture_target: CaptureTarget;
+}
+
+export interface Scope {
+  org_name: string;
+  org_slug: string;
+  vehicle_name: string;
+  vehicle_slug: string;
 }
 
 export interface AppInfo {

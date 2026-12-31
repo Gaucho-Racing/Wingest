@@ -25,37 +25,31 @@ export default function App() {
     );
   }
 
-  if (!info.signed_in) {
-    return <SignIn initialServer={info.server} onSignedIn={reload} />;
+  const configured = info.has_key && !!info.prefs.scope;
+  const signOut = async () => {
+    await api.signOut();
+    await reload();
+  };
+
+  if (configured && !changingVehicle) {
+    return <Dashboard info={info} onChangeVehicle={() => setChangingVehicle(true)} onReload={reload} />;
   }
 
-  const configured = info.has_key && info.prefs.org_id && info.prefs.vehicle_id;
-  if (!configured || changingVehicle) {
-    return (
-      <Setup
-        info={info}
-        onCancel={configured ? () => setChangingVehicle(false) : undefined}
-        onDone={async () => {
-          setChangingVehicle(false);
-          await reload();
-        }}
-        onSignOut={async () => {
-          await api.signOut();
-          await reload();
-        }}
-      />
-    );
+  const cancel = configured ? () => setChangingVehicle(false) : undefined;
+
+  if (!info.signed_in) {
+    return <SignIn initialServer={info.server} onSignedIn={reload} onCancel={cancel} />;
   }
 
   return (
-    <Dashboard
+    <Setup
       info={info}
-      onChangeVehicle={() => setChangingVehicle(true)}
-      onReload={reload}
-      onSignOut={async () => {
-        await api.signOut();
+      onCancel={cancel}
+      onDone={async () => {
+        setChangingVehicle(false);
         await reload();
       }}
+      onSignOut={signOut}
     />
   );
 }
