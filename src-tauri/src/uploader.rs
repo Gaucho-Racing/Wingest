@@ -8,7 +8,7 @@ use rumqttc::v5::mqttbytes::v5::{ConnectReturnCode, Packet, PublishProperties};
 use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop, MqttOptions};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
 
 use crate::config::MqttEndpoint;
 
@@ -126,17 +126,59 @@ struct Link {
     status_tx: watch::Sender<UploadStatus>,
 }
 
+enum LinkEvent {
+    Packet(Box<Packet>),
+    Failed { message: String, refused: bool },
+}
+
+/// Drives the MQTT event loop on its own task. `EventLoop::poll` connects
+/// inline, so cancelling it (as a `select!` arm losing to a busy telemetry
+/// channel would) restarts the TCP and TLS handshake every time and never
+/// connects.
+async fn drive(mut events: EventLoop, tx: mpsc::Sender<LinkEvent>) {
+    let mut attempt = 0u32;
+    loop {
+        let event = match events.poll().await {
+            Ok(Event::Incoming(packet)) => {
+                if matches!(&packet, Packet::ConnAck(ack) if ack.code == ConnectReturnCode::Success)
+                {
+                    attempt = 0;
+                }
+                LinkEvent::Packet(Box::new(packet))
+            }
+            Ok(Event::Outgoing(_)) => continue,
+            Err(e) => {
+                let refused = refuses_credentials(&e);
+                let failed = LinkEvent::Failed {
+                    message: e.to_string(),
+                    refused,
+                };
+                if tx.send(failed).await.is_err() || refused {
+                    return;
+                }
+                let backoff = Duration::from_secs(2u64.pow(attempt.min(5)).min(30));
+                attempt += 1;
+                sleep(backoff).await;
+                continue;
+            }
+        };
+        if tx.send(event).await.is_err() {
+            return;
+        }
+    }
+}
+
 impl Link {
     async fn run(
         mut self,
-        mut events: EventLoop,
+        events: EventLoop,
         mut rx: mpsc::UnboundedReceiver<Vec<Signal>>,
         mut stop: watch::Receiver<bool>,
     ) {
+        let (event_tx, mut link_events) = mpsc::channel(256);
+        let driver = tokio::spawn(drive(events, event_tx));
         let mut tick = interval(FLUSH_EVERY);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut attempt = 0u32;
-        let mut retry_at: Option<Instant> = None;
         let mut stopping_until: Option<Instant> = None;
 
         loop {
@@ -158,40 +200,33 @@ impl Link {
                 _ = stop.changed(), if stopping_until.is_none() => {
                     stopping_until = Some(Instant::now() + Duration::from_secs(3));
                 }
-                _ = async { sleep_until(retry_at.unwrap()).await }, if retry_at.is_some() => {
-                    retry_at = None;
-                }
-                event = events.poll(), if retry_at.is_none() && self.status.state != LinkState::Refused => {
+                Some(event) = link_events.recv() => {
                     match event {
-                        Ok(Event::Incoming(packet)) => {
-                            if self.on_packet(packet) {
-                                attempt = 0;
-                            }
+                        LinkEvent::Packet(packet) => self.on_packet(*packet),
+                        LinkEvent::Failed { refused: true, .. } => {
+                            self.refuse("The broker refused this upload key. Reconnect the vehicle to get a new one.");
                         }
-                        Ok(Event::Outgoing(_)) => {}
-                        Err(e) => {
+                        LinkEvent::Failed { message, .. } => {
                             self.in_flight = 0;
-                            if refuses_credentials(&e) {
-                                self.refuse("The broker refused this upload key. Reconnect the vehicle to get a new one.");
-                            } else {
-                                self.status.last_error = Some(e.to_string());
-                                self.status.state = LinkState::Reconnecting;
-                                let backoff = Duration::from_secs(2u64.pow(attempt.min(5)).min(30));
-                                attempt += 1;
-                                retry_at = Some(Instant::now() + backoff);
-                            }
-                            self.publish_status();
+                            self.status.last_error = Some(message);
+                            self.status.state = LinkState::Reconnecting;
                         }
                     }
+                    if self.status.state == LinkState::Refused {
+                        driver.abort();
+                    }
+                    self.publish_status();
                 }
             }
         }
         let _ = self.client.try_disconnect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        driver.abort();
         self.status.state = LinkState::Stopped;
         self.publish_status();
     }
 
-    fn on_packet(&mut self, packet: Packet) -> bool {
+    fn on_packet(&mut self, packet: Packet) {
         match packet {
             Packet::ConnAck(ack) if ack.code == ConnectReturnCode::Success => {
                 self.status.state = LinkState::Connected;
@@ -201,11 +236,9 @@ impl Link {
                     .client
                     .try_subscribe(self.errors_topic.clone(), QoS::AtLeastOnce);
                 self.flush();
-                true
             }
             Packet::PubAck(_) => {
                 self.in_flight = self.in_flight.saturating_sub(1);
-                false
             }
             Packet::Publish(p) if p.topic == self.errors_topic.as_bytes() => {
                 if let Ok(report) = serde_json::from_slice::<Report>(&p.payload) {
@@ -216,9 +249,8 @@ impl Link {
                         self.status.last_error = Some(message);
                     }
                 }
-                false
             }
-            _ => false,
+            _ => {}
         }
     }
 
