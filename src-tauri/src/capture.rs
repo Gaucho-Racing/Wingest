@@ -58,7 +58,7 @@ mod imp {
     use windows_capture::monitor::Monitor;
     use windows_capture::settings::{
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
     };
     use windows_capture::window::Window;
 
@@ -135,7 +135,7 @@ mod imp {
         }
     }
 
-    fn settings<T>(
+    fn settings<T: TryInto<GraphicsCaptureItemType>>(
         item: T,
         interval: MinimumUpdateIntervalSettings,
         frames: Frames,
