@@ -7,6 +7,7 @@ mod core;
 mod identity;
 mod live;
 mod media;
+mod pcstats;
 mod recorder;
 mod session;
 mod store;
@@ -26,6 +27,7 @@ use crate::config::Server;
 use crate::core::{Device, Org, Profile, Vehicle};
 use crate::live::{Live, LiveStatus};
 use crate::media::Media;
+use crate::pcstats::PcStats;
 use crate::recorder::{Recorder, RecordingStatus};
 use crate::session::Session;
 use crate::store::{CaptureTarget, Prefs, PrefsFile, Scope, VideoSettings};
@@ -41,6 +43,7 @@ fn err(e: impl std::fmt::Display) -> String {
 struct Pipeline {
     uploader: Option<Arc<Uploader>>,
     telemetry: Option<Telemetry>,
+    pc_stats: Option<PcStats>,
     frames: Frames,
     capture: Option<Capture>,
     recorder: Option<Recorder>,
@@ -52,6 +55,7 @@ impl Pipeline {
         Self {
             uploader: None,
             telemetry: None,
+            pc_stats: None,
             frames: capture::channel(),
             capture: None,
             recorder: None,
@@ -295,18 +299,22 @@ async fn start_telemetry(state: &AppState) -> CmdResult<()> {
     let telemetry = Telemetry::start(port, uploader.clone()).await.map_err(|e| {
         format!("Couldn't listen on UDP port {port}: {e}. Close anything else using it, or pick another port.")
     })?;
+    pipeline.pc_stats = Some(PcStats::start(uploader.clone()));
     pipeline.uploader = Some(uploader);
     pipeline.telemetry = Some(telemetry);
     Ok(())
 }
 
 async fn stop_telemetry(state: &AppState) {
-    let (telemetry, uploader) = {
+    let (telemetry, pc_stats, uploader) = {
         let mut p = state.pipeline.lock().await;
-        (p.telemetry.take(), p.uploader.take())
+        (p.telemetry.take(), p.pc_stats.take(), p.uploader.take())
     };
     if let Some(t) = telemetry {
         t.stop();
+    }
+    if let Some(s) = pc_stats {
+        s.stop().await;
     }
     if let Some(u) = uploader.and_then(|u| Arc::try_unwrap(u).ok()) {
         u.stop().await;
